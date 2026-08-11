@@ -1,0 +1,6 @@
+-Wno-frame-address
+-mlongcalls
+-fno-builtin-memcpy
+-fno-builtin-memset
+-fno-builtin-bzero
+"-specs=C:/Users/trevo/OneDrive/Desktop/environmental-dashboard/environmental_dashboard/build/specs/picolibc.specs"

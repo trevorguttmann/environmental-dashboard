@@ -1,0 +1,2716 @@
+#include <stdio.h>
+#include <stdint.h>
+#include <inttypes.h>
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+#include "driver/spi_master.h"
+#include "driver/gpio.h"
+#include "driver/i2c_master.h"
+
+#define PIN_MOSI GPIO_NUM_23
+#define PIN_SCLK GPIO_NUM_18
+#define PIN_CS GPIO_NUM_5
+#define PIN_DC GPIO_NUM_2
+#define PIN_RST GPIO_NUM_4
+#define SCREEN_WIDTH 320
+#define SCREEN_HEIGHT 240
+
+#define ILI9341_PWCTR1 0xC0
+#define ILI9341_PWCTR2 0xC1
+#define ILI9341_VMCTR1 0xC5
+#define ILI9341_VMCTR2 0xC7
+#define ILI9341_MADCTL 0x36 // note: the forum comment says 0x0B, that's wrong — MADCTL is 0x36 per the datasheet
+#define ILI9341_PIXFMT 0x3A
+#define ILI9341_FRMCTR1 0xB1
+#define ILI9341_DFUNCTR 0xB6
+#define ILI9341_GAMMASET 0x26
+#define ILI9341_GMCTRP1 0xE0
+#define ILI9341_GMCTRN1 0xE1
+#define ILI9341_SLPOUT 0x11
+#define ILI9341_VSCRSADD 0x37
+#define ILI9341_DISPON 0x29
+
+static const uint8_t initcmd[] = {
+    0xEF, 3, 0x03, 0x80, 0x02,
+    0xCF, 3, 0x00, 0xC1, 0x30,
+    0xED, 4, 0x64, 0x03, 0x12, 0x81,
+    0xE8, 3, 0x85, 0x00, 0x78,
+    0xCB, 5, 0x39, 0x2C, 0x00, 0x34, 0x02,
+    0xF7, 1, 0x20,
+    0xEA, 2, 0x00, 0x00,
+    ILI9341_PWCTR1, 1, 0x23,       // Power control VRH[5:0]
+    ILI9341_PWCTR2, 1, 0x10,       // Power control SAP[2:0];BT[3:0]
+    ILI9341_VMCTR1, 2, 0x3e, 0x28, // VCM control
+    ILI9341_VMCTR2, 1, 0x86,       // VCM control2
+    ILI9341_MADCTL, 1, 0x28,       // Horizontal orientation
+    ILI9341_VSCRSADD, 1, 0x00,     // Vertical scroll zero
+    ILI9341_PIXFMT, 1, 0x55,
+    ILI9341_FRMCTR1, 2, 0x00, 0x18,
+    ILI9341_DFUNCTR, 3, 0x08, 0x82, 0x27,                    // Display Function Control
+    0xF2, 1, 0x00,                                           // 3Gamma Function Disable
+    ILI9341_GAMMASET, 1, 0x01,                               // Gamma curve selected
+    ILI9341_GMCTRP1, 15, 0x0F, 0x31, 0x2B, 0x0C, 0x0E, 0x08, // Set Gamma
+    0x4E, 0xF1, 0x37, 0x07, 0x10, 0x03, 0x0E, 0x09, 0x00,
+    ILI9341_GMCTRN1, 15, 0x00, 0x0E, 0x14, 0x03, 0x11, 0x07, // Set Gamma
+    0x31, 0xC1, 0x48, 0x08, 0x0F, 0x0C, 0x31, 0x36, 0x0F,
+    ILI9341_SLPOUT, 0x80, // Exit Sleep
+    ILI9341_DISPON, 0x80, // Display on
+    0x00                  // End of list
+};
+
+static unsigned char font8x16[][16] = {
+    {
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+    }, // 0x00,
+    {
+        0x00,
+        0x00,
+        0x7E,
+        0x81,
+        0xA5,
+        0x81,
+        0x81,
+        0xBD,
+        0x99,
+        0x81,
+        0x81,
+        0x7E,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+    }, // 0x01,
+    {
+        0x00,
+        0x00,
+        0x7E,
+        0xFF,
+        0xDB,
+        0xFF,
+        0xFF,
+        0xC3,
+        0xE7,
+        0xFF,
+        0xFF,
+        0x7E,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+    }, // 0x02,
+    {
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+        0x6C,
+        0xFE,
+        0xFE,
+        0xFE,
+        0xFE,
+        0x7C,
+        0x38,
+        0x10,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+    }, // 0x03,
+    {
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+        0x10,
+        0x38,
+        0x7C,
+        0xFE,
+        0x7C,
+        0x38,
+        0x10,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+    }, // 0x04,
+    {
+        0x00,
+        0x00,
+        0x00,
+        0x18,
+        0x3C,
+        0x3C,
+        0xE7,
+        0xE7,
+        0xE7,
+        0x18,
+        0x18,
+        0x3C,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+    }, // 0x05,
+    {
+        0x00,
+        0x00,
+        0x00,
+        0x18,
+        0x3C,
+        0x7E,
+        0xFF,
+        0xFF,
+        0x7E,
+        0x18,
+        0x18,
+        0x3C,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+    }, // 0x06,
+    {
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+        0x18,
+        0x3C,
+        0x3C,
+        0x18,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+    }, // 0x07,
+    {
+        0xFF,
+        0xFF,
+        0xFF,
+        0xFF,
+        0xFF,
+        0xFF,
+        0xE7,
+        0xC3,
+        0xC3,
+        0xE7,
+        0xFF,
+        0xFF,
+        0xFF,
+        0xFF,
+        0xFF,
+        0xFF,
+    }, // 0x08,
+    {
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+        0x3C,
+        0x66,
+        0x42,
+        0x42,
+        0x66,
+        0x3C,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+    }, // 0x09,
+    {
+        0xFF,
+        0xFF,
+        0xFF,
+        0xFF,
+        0xFF,
+        0xC3,
+        0x99,
+        0xBD,
+        0xBD,
+        0x99,
+        0xC3,
+        0xFF,
+        0xFF,
+        0xFF,
+        0xFF,
+        0xFF,
+    }, // 0x0A,
+    {
+        0x00,
+        0x00,
+        0x1E,
+        0x0E,
+        0x1A,
+        0x32,
+        0x78,
+        0xCC,
+        0xCC,
+        0xCC,
+        0xCC,
+        0x78,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+    }, // 0x0B,
+    {
+        0x00,
+        0x00,
+        0x3C,
+        0x66,
+        0x66,
+        0x66,
+        0x66,
+        0x3C,
+        0x18,
+        0x7E,
+        0x18,
+        0x18,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+    }, // 0x0C,
+    {
+        0x00,
+        0x00,
+        0x3F,
+        0x33,
+        0x3F,
+        0x30,
+        0x30,
+        0x30,
+        0x30,
+        0x70,
+        0xF0,
+        0xE0,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+    }, // 0x0D,
+    {
+        0x00,
+        0x00,
+        0x7F,
+        0x63,
+        0x7F,
+        0x63,
+        0x63,
+        0x63,
+        0x63,
+        0x67,
+        0xE7,
+        0xE6,
+        0xC0,
+        0x00,
+        0x00,
+        0x00,
+    }, // 0x0E,
+    {
+        0x00,
+        0x00,
+        0x00,
+        0x18,
+        0x18,
+        0xDB,
+        0x3C,
+        0xE7,
+        0x3C,
+        0xDB,
+        0x18,
+        0x18,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+    }, // 0x0F,
+    {
+        0x00,
+        0x80,
+        0xC0,
+        0xE0,
+        0xF0,
+        0xF8,
+        0xFE,
+        0xF8,
+        0xF0,
+        0xE0,
+        0xC0,
+        0x80,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+    }, // 0x10,
+    {
+        0x00,
+        0x02,
+        0x06,
+        0x0E,
+        0x1E,
+        0x3E,
+        0xFE,
+        0x3E,
+        0x1E,
+        0x0E,
+        0x06,
+        0x02,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+    }, // 0x11,
+    {
+        0x00,
+        0x00,
+        0x18,
+        0x3C,
+        0x7E,
+        0x18,
+        0x18,
+        0x18,
+        0x7E,
+        0x3C,
+        0x18,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+    }, // 0x12,
+    {
+        0x00,
+        0x00,
+        0x66,
+        0x66,
+        0x66,
+        0x66,
+        0x66,
+        0x66,
+        0x66,
+        0x00,
+        0x66,
+        0x66,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+    }, // 0x13,
+    {
+        0x00,
+        0x00,
+        0x7F,
+        0xDB,
+        0xDB,
+        0xDB,
+        0x7B,
+        0x1B,
+        0x1B,
+        0x1B,
+        0x1B,
+        0x1B,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+    }, // 0x14,
+    {
+        0x00,
+        0x7C,
+        0xC6,
+        0x60,
+        0x38,
+        0x6C,
+        0xC6,
+        0xC6,
+        0x6C,
+        0x38,
+        0x0C,
+        0xC6,
+        0x7C,
+        0x00,
+        0x00,
+        0x00,
+    }, // 0x15,
+    {
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+        0xFE,
+        0xFE,
+        0xFE,
+        0xFE,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+    }, // 0x16,
+    {
+        0x00,
+        0x00,
+        0x18,
+        0x3C,
+        0x7E,
+        0x18,
+        0x18,
+        0x18,
+        0x7E,
+        0x3C,
+        0x18,
+        0x7E,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+    }, // 0x17,
+    {
+        0x00,
+        0x00,
+        0x18,
+        0x3C,
+        0x7E,
+        0x18,
+        0x18,
+        0x18,
+        0x18,
+        0x18,
+        0x18,
+        0x18,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+    }, // 0x18,
+    {
+        0x00,
+        0x00,
+        0x18,
+        0x18,
+        0x18,
+        0x18,
+        0x18,
+        0x18,
+        0x18,
+        0x7E,
+        0x3C,
+        0x18,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+    }, // 0x19,
+    {
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+        0x18,
+        0x0C,
+        0xFE,
+        0x0C,
+        0x18,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+    }, // 0x1A,
+    {
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+        0x30,
+        0x60,
+        0xFE,
+        0x60,
+        0x30,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+    }, // 0x1B, esc
+    {
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+        0xC0,
+        0xC0,
+        0xC0,
+        0xFE,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+    }, // 0x1C,
+    {
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+        0x28,
+        0x6C,
+        0xFE,
+        0x6C,
+        0x28,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+    }, // 0x1D,
+    {
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+        0x10,
+        0x38,
+        0x38,
+        0x7C,
+        0x7C,
+        0xFE,
+        0xFE,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+    }, // 0x1E,
+    {
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+        0xFE,
+        0xFE,
+        0x7C,
+        0x7C,
+        0x38,
+        0x38,
+        0x10,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+    }, // 0x1F,
+    {
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+    }, // 0x20, ' '
+    {
+        0x00,
+        0x00,
+        0x18,
+        0x3C,
+        0x3C,
+        0x3C,
+        0x18,
+        0x18,
+        0x18,
+        0x00,
+        0x18,
+        0x18,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+    }, // 0x21, '!'
+    {
+        0x00,
+        0x66,
+        0x66,
+        0x66,
+        0x24,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+    }, // 0x22, '"'
+    {
+        0x00,
+        0x00,
+        0x00,
+        0x6C,
+        0x6C,
+        0xFE,
+        0x6C,
+        0x6C,
+        0x6C,
+        0xFE,
+        0x6C,
+        0x6C,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+    }, // 0x23, '#'
+    {
+        0x18,
+        0x18,
+        0x7C,
+        0xC6,
+        0xC2,
+        0xC0,
+        0x7C,
+        0x06,
+        0x06,
+        0x86,
+        0xC6,
+        0x7C,
+        0x18,
+        0x18,
+        0x00,
+        0x00,
+    }, // 0x24, '$'
+    {
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+        0xC2,
+        0xC6,
+        0x0C,
+        0x18,
+        0x30,
+        0x60,
+        0xC6,
+        0x86,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+    }, // 0x25, '%'
+    {
+        0x00,
+        0x00,
+        0x38,
+        0x6C,
+        0x6C,
+        0x38,
+        0x76,
+        0xDC,
+        0xCC,
+        0xCC,
+        0xCC,
+        0x76,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+    }, // 0x26, '&'
+    {
+        0x00,
+        0x30,
+        0x30,
+        0x30,
+        0x60,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+    }, // 0x27, '''
+    {
+        0x00,
+        0x00,
+        0x0C,
+        0x18,
+        0x30,
+        0x30,
+        0x30,
+        0x30,
+        0x30,
+        0x30,
+        0x18,
+        0x0C,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+    }, // 0x28, '('
+    {
+        0x00,
+        0x00,
+        0x30,
+        0x18,
+        0x0C,
+        0x0C,
+        0x0C,
+        0x0C,
+        0x0C,
+        0x0C,
+        0x18,
+        0x30,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+    }, // 0x29, ')'
+    {
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+        0x66,
+        0x3C,
+        0xFF,
+        0x3C,
+        0x66,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+    }, // 0x2A, '*'
+    {
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+        0x18,
+        0x18,
+        0x7E,
+        0x18,
+        0x18,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+    }, // 0x2B, '+'
+    {
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+        0x18,
+        0x18,
+        0x18,
+        0x30,
+        0x00,
+        0x00,
+        0x00,
+    }, // 0x2C, '
+    {
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+        0xFE,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+    }, // 0x2D, '-'
+    {
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+        0x18,
+        0x18,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+    }, // 0x2E, '.'
+    {
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+        0x02,
+        0x06,
+        0x0C,
+        0x18,
+        0x30,
+        0x60,
+        0xC0,
+        0x80,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+    }, // 0x2F, '/'
+    {
+        0x00,
+        0x00,
+        0x38,
+        0x6C,
+        0xC6,
+        0xC6,
+        0xD6,
+        0xD6,
+        0xC6,
+        0xC6,
+        0x6C,
+        0x38,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+    }, // 0x30, '0'
+    {
+        0x00,
+        0x00,
+        0x18,
+        0x38,
+        0x78,
+        0x18,
+        0x18,
+        0x18,
+        0x18,
+        0x18,
+        0x18,
+        0x7E,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+    }, // 0x31, '1'
+    {
+        0x00,
+        0x00,
+        0x7C,
+        0xC6,
+        0x06,
+        0x0C,
+        0x18,
+        0x30,
+        0x60,
+        0xC0,
+        0xC6,
+        0xFE,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+    }, // 0x32, '2'
+    {
+        0x00,
+        0x00,
+        0x7C,
+        0xC6,
+        0x06,
+        0x06,
+        0x3C,
+        0x06,
+        0x06,
+        0x06,
+        0xC6,
+        0x7C,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+    }, // 0x33, '3'
+    {
+        0x00,
+        0x00,
+        0x0C,
+        0x1C,
+        0x3C,
+        0x6C,
+        0xCC,
+        0xFE,
+        0x0C,
+        0x0C,
+        0x0C,
+        0x1E,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+    }, // 0x34, '4'
+    {
+        0x00,
+        0x00,
+        0xFE,
+        0xC0,
+        0xC0,
+        0xC0,
+        0xFC,
+        0x06,
+        0x06,
+        0x06,
+        0xC6,
+        0x7C,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+    }, // 0x35, '5'
+    {
+        0x00,
+        0x00,
+        0x38,
+        0x60,
+        0xC0,
+        0xC0,
+        0xFC,
+        0xC6,
+        0xC6,
+        0xC6,
+        0xC6,
+        0x7C,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+    }, // 0x36, '6'
+    {
+        0x00,
+        0x00,
+        0xFE,
+        0xC6,
+        0x06,
+        0x06,
+        0x0C,
+        0x18,
+        0x30,
+        0x30,
+        0x30,
+        0x30,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+    }, // 0x37, '7'
+    {
+        0x00,
+        0x00,
+        0x7C,
+        0xC6,
+        0xC6,
+        0xC6,
+        0x7C,
+        0xC6,
+        0xC6,
+        0xC6,
+        0xC6,
+        0x7C,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+    }, // 0x38, '8'
+    {
+        0x00,
+        0x00,
+        0x7C,
+        0xC6,
+        0xC6,
+        0xC6,
+        0x7E,
+        0x06,
+        0x06,
+        0x06,
+        0x0C,
+        0x78,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+    }, // 0x39, '9'
+    {
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+        0x18,
+        0x18,
+        0x00,
+        0x00,
+        0x00,
+        0x18,
+        0x18,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+    }, // 0x3A, ':'
+    {
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+        0x18,
+        0x18,
+        0x00,
+        0x00,
+        0x00,
+        0x18,
+        0x18,
+        0x30,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+    }, // 0x3B, ';'
+    {
+        0x00,
+        0x00,
+        0x00,
+        0x06,
+        0x0C,
+        0x18,
+        0x30,
+        0x60,
+        0x30,
+        0x18,
+        0x0C,
+        0x06,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+    }, // 0x3C, '<'
+    {
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+        0x7E,
+        0x00,
+        0x00,
+        0x7E,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+    }, // 0x3D, '='
+    {
+        0x00,
+        0x00,
+        0x00,
+        0x60,
+        0x30,
+        0x18,
+        0x0C,
+        0x06,
+        0x0C,
+        0x18,
+        0x30,
+        0x60,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+    }, // 0x3E, '>'
+    {
+        0x00,
+        0x00,
+        0x7C,
+        0xC6,
+        0xC6,
+        0x0C,
+        0x18,
+        0x18,
+        0x18,
+        0x00,
+        0x18,
+        0x18,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+    }, // 0x3F, '?'
+    {
+        0x00,
+        0x00,
+        0x00,
+        0x7C,
+        0xC6,
+        0xC6,
+        0xDE,
+        0xDE,
+        0xDE,
+        0xDC,
+        0xC0,
+        0x7C,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+    }, // 0x40, '@'
+    {
+        0x00,
+        0x00,
+        0x10,
+        0x38,
+        0x6C,
+        0xC6,
+        0xC6,
+        0xFE,
+        0xC6,
+        0xC6,
+        0xC6,
+        0xC6,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+    }, // 0x41, 'A'
+    {
+        0x00,
+        0x00,
+        0xFC,
+        0x66,
+        0x66,
+        0x66,
+        0x7C,
+        0x66,
+        0x66,
+        0x66,
+        0x66,
+        0xFC,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+    }, // 0x42, 'B'
+    {
+        0x00,
+        0x00,
+        0x3C,
+        0x66,
+        0xC2,
+        0xC0,
+        0xC0,
+        0xC0,
+        0xC0,
+        0xC2,
+        0x66,
+        0x3C,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+    }, // 0x43, 'C'
+    {
+        0x00,
+        0x00,
+        0xF8,
+        0x6C,
+        0x66,
+        0x66,
+        0x66,
+        0x66,
+        0x66,
+        0x66,
+        0x6C,
+        0xF8,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+    }, // 0x44, 'D'
+    {
+        0x00,
+        0x00,
+        0xFE,
+        0x66,
+        0x62,
+        0x68,
+        0x78,
+        0x68,
+        0x60,
+        0x62,
+        0x66,
+        0xFE,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+    }, // 0x45, 'E'
+    {
+        0x00,
+        0x00,
+        0xFE,
+        0x66,
+        0x62,
+        0x68,
+        0x78,
+        0x68,
+        0x60,
+        0x60,
+        0x60,
+        0xF0,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+    }, // 0x46, 'F'
+    {
+        0x00,
+        0x00,
+        0x3C,
+        0x66,
+        0xC2,
+        0xC0,
+        0xC0,
+        0xDE,
+        0xC6,
+        0xC6,
+        0x66,
+        0x3A,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+    }, // 0x47, 'G'
+    {
+        0x00,
+        0x00,
+        0xC6,
+        0xC6,
+        0xC6,
+        0xC6,
+        0xFE,
+        0xC6,
+        0xC6,
+        0xC6,
+        0xC6,
+        0xC6,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+    }, // 0x48, 'H'
+    {
+        0x00,
+        0x00,
+        0x3C,
+        0x18,
+        0x18,
+        0x18,
+        0x18,
+        0x18,
+        0x18,
+        0x18,
+        0x18,
+        0x3C,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+    }, // 0x49, 'I'
+    {
+        0x00,
+        0x00,
+        0x1E,
+        0x0C,
+        0x0C,
+        0x0C,
+        0x0C,
+        0x0C,
+        0xCC,
+        0xCC,
+        0xCC,
+        0x78,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+    }, // 0x4A, 'J'
+    {
+        0x00,
+        0x00,
+        0xE6,
+        0x66,
+        0x66,
+        0x6C,
+        0x78,
+        0x78,
+        0x6C,
+        0x66,
+        0x66,
+        0xE6,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+    }, // 0x4B, 'K'
+    {
+        0x00,
+        0x00,
+        0xF0,
+        0x60,
+        0x60,
+        0x60,
+        0x60,
+        0x60,
+        0x60,
+        0x62,
+        0x66,
+        0xFE,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+    }, // 0x4C, 'L'
+    {
+        0x00,
+        0x00,
+        0xC6,
+        0xEE,
+        0xFE,
+        0xFE,
+        0xD6,
+        0xC6,
+        0xC6,
+        0xC6,
+        0xC6,
+        0xC6,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+    }, // 0x4D, 'M'
+    {
+        0x00,
+        0x00,
+        0xC6,
+        0xE6,
+        0xF6,
+        0xFE,
+        0xDE,
+        0xCE,
+        0xC6,
+        0xC6,
+        0xC6,
+        0xC6,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+    }, // 0x4E, 'N'
+    {
+        0x00,
+        0x00,
+        0x7C,
+        0xC6,
+        0xC6,
+        0xC6,
+        0xC6,
+        0xC6,
+        0xC6,
+        0xC6,
+        0xC6,
+        0x7C,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+    }, // 0x4F, 'O'
+    {
+        0x00,
+        0x00,
+        0xFC,
+        0x66,
+        0x66,
+        0x66,
+        0x7C,
+        0x60,
+        0x60,
+        0x60,
+        0x60,
+        0xF0,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+    }, // 0x50, 'P'
+    {
+        0x00,
+        0x00,
+        0x7C,
+        0xC6,
+        0xC6,
+        0xC6,
+        0xC6,
+        0xC6,
+        0xC6,
+        0xD6,
+        0xDE,
+        0x7C,
+        0x0C,
+        0x0E,
+        0x00,
+        0x00,
+    }, // 0x51, 'Q'
+    {
+        0x00,
+        0x00,
+        0xFC,
+        0x66,
+        0x66,
+        0x66,
+        0x7C,
+        0x6C,
+        0x66,
+        0x66,
+        0x66,
+        0xE6,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+    }, // 0x52, 'R'
+    {
+        0x00,
+        0x00,
+        0x7C,
+        0xC6,
+        0xC6,
+        0x60,
+        0x38,
+        0x0C,
+        0x06,
+        0xC6,
+        0xC6,
+        0x7C,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+    }, // 0x53, 'S'
+    {
+        0x00,
+        0x00,
+        0x7E,
+        0x7E,
+        0x5A,
+        0x18,
+        0x18,
+        0x18,
+        0x18,
+        0x18,
+        0x18,
+        0x3C,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+    }, // 0x54, 'T'
+    {
+        0x00,
+        0x00,
+        0xC6,
+        0xC6,
+        0xC6,
+        0xC6,
+        0xC6,
+        0xC6,
+        0xC6,
+        0xC6,
+        0xC6,
+        0x7C,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+    }, // 0x55, 'U'
+    {
+        0x00,
+        0x00,
+        0xC6,
+        0xC6,
+        0xC6,
+        0xC6,
+        0xC6,
+        0xC6,
+        0xC6,
+        0x6C,
+        0x38,
+        0x10,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+    }, // 0x56, 'V'
+    {
+        0x00,
+        0x00,
+        0xC6,
+        0xC6,
+        0xC6,
+        0xC6,
+        0xD6,
+        0xD6,
+        0xD6,
+        0xFE,
+        0xEE,
+        0x6C,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+    }, // 0x57, 'W'
+    {
+        0x00,
+        0x00,
+        0xC6,
+        0xC6,
+        0x6C,
+        0x7C,
+        0x38,
+        0x38,
+        0x7C,
+        0x6C,
+        0xC6,
+        0xC6,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+    }, // 0x58, 'X'
+    {
+        0x00,
+        0x00,
+        0x66,
+        0x66,
+        0x66,
+        0x66,
+        0x3C,
+        0x18,
+        0x18,
+        0x18,
+        0x18,
+        0x3C,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+    }, // 0x59, 'Y'
+    {
+        0x00,
+        0x00,
+        0xFE,
+        0xC6,
+        0x86,
+        0x0C,
+        0x18,
+        0x30,
+        0x60,
+        0xC2,
+        0xC6,
+        0xFE,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+    }, // 0x5A, 'Z'
+    {
+        0x00,
+        0x00,
+        0x3C,
+        0x30,
+        0x30,
+        0x30,
+        0x30,
+        0x30,
+        0x30,
+        0x30,
+        0x30,
+        0x3C,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+    }, // 0x5B, '['
+    {
+        0x00,
+        0x00,
+        0x00,
+        0x80,
+        0xC0,
+        0xE0,
+        0x70,
+        0x38,
+        0x1C,
+        0x0E,
+        0x06,
+        0x02,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+    }, // 0x5C, '\'
+    {
+        0x00,
+        0x00,
+        0x3C,
+        0x0C,
+        0x0C,
+        0x0C,
+        0x0C,
+        0x0C,
+        0x0C,
+        0x0C,
+        0x0C,
+        0x3C,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+    }, // 0x5D, ']'
+    {
+        0x10,
+        0x38,
+        0x6C,
+        0xC6,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+    }, // 0x5E, '^'
+    {
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+        0xFF,
+        0x00,
+        0x00,
+    }, // 0x5F, '_'
+    {
+        0x30,
+        0x30,
+        0x18,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+    }, // 0x60, '`'
+    {
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+        0x78,
+        0x0C,
+        0x7C,
+        0xCC,
+        0xCC,
+        0xCC,
+        0x76,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+    }, // 0x61, 'a'
+    {
+        0x00,
+        0x00,
+        0xE0,
+        0x60,
+        0x60,
+        0x78,
+        0x6C,
+        0x66,
+        0x66,
+        0x66,
+        0x66,
+        0x7C,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+    }, // 0x62, 'b'
+    {
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+        0x7C,
+        0xC6,
+        0xC0,
+        0xC0,
+        0xC0,
+        0xC6,
+        0x7C,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+    }, // 0x63, 'c'
+    {
+        0x00,
+        0x00,
+        0x1C,
+        0x0C,
+        0x0C,
+        0x3C,
+        0x6C,
+        0xCC,
+        0xCC,
+        0xCC,
+        0xCC,
+        0x76,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+    }, // 0x64, 'd'
+    {
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+        0x7C,
+        0xC6,
+        0xFE,
+        0xC0,
+        0xC0,
+        0xC6,
+        0x7C,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+    }, // 0x65, 'e'
+    {
+        0x00,
+        0x00,
+        0x38,
+        0x6C,
+        0x64,
+        0x60,
+        0xF0,
+        0x60,
+        0x60,
+        0x60,
+        0x60,
+        0xF0,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+    }, // 0x66, 'f'
+    {
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+        0x76,
+        0xCC,
+        0xCC,
+        0xCC,
+        0xCC,
+        0xCC,
+        0x7C,
+        0x0C,
+        0xCC,
+        0x78,
+        0x00,
+    }, // 0x67, 'g'
+    {
+        0x00,
+        0x00,
+        0xE0,
+        0x60,
+        0x60,
+        0x6C,
+        0x76,
+        0x66,
+        0x66,
+        0x66,
+        0x66,
+        0xE6,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+    }, // 0x68, 'h'
+    {
+        0x00,
+        0x00,
+        0x18,
+        0x18,
+        0x00,
+        0x38,
+        0x18,
+        0x18,
+        0x18,
+        0x18,
+        0x18,
+        0x3C,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+    }, // 0x69, 'i'
+    {
+        0x00,
+        0x00,
+        0x06,
+        0x06,
+        0x00,
+        0x0E,
+        0x06,
+        0x06,
+        0x06,
+        0x06,
+        0x06,
+        0x06,
+        0x66,
+        0x66,
+        0x3C,
+        0x00,
+    }, // 0x6A, 'j'
+    {
+        0x00,
+        0x00,
+        0xE0,
+        0x60,
+        0x60,
+        0x66,
+        0x6C,
+        0x78,
+        0x78,
+        0x6C,
+        0x66,
+        0xE6,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+    }, // 0x6B, 'k'
+    {
+        0x00,
+        0x00,
+        0x38,
+        0x18,
+        0x18,
+        0x18,
+        0x18,
+        0x18,
+        0x18,
+        0x18,
+        0x18,
+        0x3C,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+    }, // 0x6C, 'l'
+    {
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+        0xEC,
+        0xFE,
+        0xD6,
+        0xD6,
+        0xD6,
+        0xD6,
+        0xC6,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+    }, // 0x6D, 'm'
+    {
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+        0xDC,
+        0x66,
+        0x66,
+        0x66,
+        0x66,
+        0x66,
+        0x66,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+    }, // 0x6E, 'n'
+    {
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+        0x7C,
+        0xC6,
+        0xC6,
+        0xC6,
+        0xC6,
+        0xC6,
+        0x7C,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+    }, // 0x6F, 'o'
+    {
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+        0xDC,
+        0x66,
+        0x66,
+        0x66,
+        0x66,
+        0x66,
+        0x7C,
+        0x60,
+        0x60,
+        0xF0,
+        0x00,
+    }, // 0x70, 'p'
+    {
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+        0x76,
+        0xCC,
+        0xCC,
+        0xCC,
+        0xCC,
+        0xCC,
+        0x7C,
+        0x0C,
+        0x0C,
+        0x1E,
+        0x00,
+    }, // 0x71, 'q'
+    {
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+        0xDC,
+        0x76,
+        0x66,
+        0x60,
+        0x60,
+        0x60,
+        0xF0,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+    }, // 0x72, 'r'
+    {
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+        0x7C,
+        0xC6,
+        0x60,
+        0x38,
+        0x0C,
+        0xC6,
+        0x7C,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+    }, // 0x73, 's'
+    {
+        0x00,
+        0x00,
+        0x10,
+        0x30,
+        0x30,
+        0xFC,
+        0x30,
+        0x30,
+        0x30,
+        0x30,
+        0x36,
+        0x1C,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+    }, // 0x74, 't'
+    {
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+        0xCC,
+        0xCC,
+        0xCC,
+        0xCC,
+        0xCC,
+        0xCC,
+        0x76,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+    }, // 0x75, 'u'
+    {
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+        0x66,
+        0x66,
+        0x66,
+        0x66,
+        0x66,
+        0x3C,
+        0x18,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+    }, // 0x76, 'v'
+    {
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+        0xC6,
+        0xC6,
+        0xD6,
+        0xD6,
+        0xD6,
+        0xFE,
+        0x6C,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+    }, // 0x77, 'w'
+    {
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+        0xC6,
+        0x6C,
+        0x38,
+        0x38,
+        0x38,
+        0x6C,
+        0xC6,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+    }, // 0x78, 'x'
+    {
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+        0xC6,
+        0xC6,
+        0xC6,
+        0xC6,
+        0xC6,
+        0xC6,
+        0x7E,
+        0x06,
+        0x0C,
+        0xF8,
+        0x00,
+    }, // 0x79, 'y'
+    {
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+        0xFE,
+        0xCC,
+        0x18,
+        0x30,
+        0x60,
+        0xC6,
+        0xFE,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+    }, // 0x7A, 'z'
+    {
+        0x00,
+        0x00,
+        0x0E,
+        0x18,
+        0x18,
+        0x18,
+        0x70,
+        0x18,
+        0x18,
+        0x18,
+        0x18,
+        0x0E,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+    }, // 0x7B, '{'
+    {
+        0x00,
+        0x00,
+        0x18,
+        0x18,
+        0x18,
+        0x18,
+        0x00,
+        0x18,
+        0x18,
+        0x18,
+        0x18,
+        0x18,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+    }, // 0x7C, '|'
+    {
+        0x00,
+        0x00,
+        0x70,
+        0x18,
+        0x18,
+        0x18,
+        0x0E,
+        0x18,
+        0x18,
+        0x18,
+        0x18,
+        0x70,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+    }, // 0x7D, '}'
+    {
+        0x00,
+        0x00,
+        0x76,
+        0xDC,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+    }, // 0x7E, '~'
+    {
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+    }, // 0x7F, delete
+};
+
+// BME280 Read Calibration Instructions
+typedef struct
+{
+    int16_t dig_T2, dig_T3, dig_P2, dig_P3, dig_P4, dig_P5, dig_P6, dig_P7, dig_P8, dig_P9, dig_H2, dig_H4, dig_H5;
+    uint16_t dig_T1, dig_P1;
+    unsigned char dig_H1, dig_H3;
+    char dig_H6;
+} bme280_calib_t;
+
+// Fine resolution temperature measurement (for BME280 compensation formulas)
+static int32_t t_fine;
+
+void send_command(spi_device_handle_t spi, uint8_t cmd);
+void send_data(spi_device_handle_t spi, uint8_t data);
+void ili9341_init(spi_device_handle_t spi);
+void fill_screen(spi_device_handle_t spi, uint16_t color);
+void draw_pixel(spi_device_handle_t spi, int x, int y, uint16_t color);
+void draw_char(spi_device_handle_t spi, char c, int x, int y, uint16_t color);
+void draw_string(spi_device_handle_t spi, char *str, int x, int y, uint16_t color);
+void sensor_read_calibration(i2c_master_dev_handle_t sensor, bme280_calib_t *calib);
+int32_t read_raw_temp_C(i2c_master_dev_handle_t sensor);
+int32_t compensate_T_int32(bme280_calib_t *calib, int32_t adc_T);
+int32_t calculate_temp_F(bme280_calib_t *calib, int32_t adc_T);
+void fill_background(spi_device_handle_t spi, uint16_t color);
+
+void app_main()
+{
+    spi_bus_config_t bus_config = {
+        .mosi_io_num = PIN_MOSI,
+        .miso_io_num = -1,
+        .sclk_io_num = PIN_SCLK,
+        .quadwp_io_num = -1,
+        .quadhd_io_num = -1,
+        .max_transfer_sz = 4096};
+
+    spi_device_interface_config_t interface_config = {
+        .clock_speed_hz = 20 * 1000 * 1000,
+        .mode = 0,
+        .clock_source = SPI_CLK_SRC_DEFAULT,
+        .spics_io_num = PIN_CS,
+        .queue_size = 7};
+
+    spi_bus_initialize(SPI2_HOST, &bus_config, SPI_DMA_CH_AUTO);
+    spi_device_handle_t spi;
+    spi_bus_add_device(SPI2_HOST, &interface_config, &spi);
+
+    gpio_config_t io_config = {
+        .pin_bit_mask = (1ULL << PIN_DC) | (1ULL << PIN_RST),
+        .mode = GPIO_MODE_OUTPUT};
+
+    gpio_config(&io_config);
+
+    // Hardware reset sequence — MUST run before ili9341_init()
+    gpio_set_level(PIN_RST, 1);
+    vTaskDelay(pdMS_TO_TICKS(10));
+    gpio_set_level(PIN_RST, 0);
+    vTaskDelay(pdMS_TO_TICKS(10));
+    gpio_set_level(PIN_RST, 1);
+    vTaskDelay(pdMS_TO_TICKS(120));
+
+    printf("Starting init...\n");
+    ili9341_init(spi);
+    printf("Init done\n");
+
+    i2c_master_bus_handle_t sensor_bus_handle;
+
+    i2c_master_bus_config_t sensor_bus_config = {
+        .i2c_port = -1,
+        .sda_io_num = GPIO_NUM_21,
+        .scl_io_num = GPIO_NUM_22,
+        .clk_source = I2C_CLK_SRC_DEFAULT,
+        .glitch_ignore_cnt = 7,
+        .intr_priority = 0,
+        .trans_queue_depth = 0,
+        .flags.enable_internal_pullup = true};
+
+    i2c_device_config_t sensor_config = {
+        .dev_addr_length = I2C_ADDR_BIT_LEN_7,
+        .device_address = 0x77,
+        .scl_speed_hz = 100000,
+        .scl_wait_us = 0,
+        .flags.disable_ack_check = false};
+
+    i2c_master_dev_handle_t sensor_handle;
+
+    // Create new buses and device for I2C Temp Sensor
+    i2c_new_master_bus(&sensor_bus_config, &sensor_bus_handle);                   // Allocate bus for i2c sensor
+    i2c_master_bus_add_device(sensor_bus_handle, &sensor_config, &sensor_handle); // Add i2c bus device (sensor)
+
+    // Configure BME sensor
+    bme280_calib_t calib;
+    sensor_read_calibration(sensor_handle, &calib);
+
+    // Set pressure and temperature data acquisition options on BME280
+    uint8_t ctrl_meas[2] = {0xF4, 0x27};
+    i2c_master_transmit(sensor_handle, ctrl_meas, 2, -1);
+
+    // Change/fill background color
+    fill_background(spi, 0xFFFF);
+
+    int32_t old_temp = 0;
+    while (true)
+    {
+        printf("ESP32 is running\n");
+        draw_string(spi, "hello, trevor", 10, 10, 0x0000);
+        draw_string(spi, "room temp", 10, 60, 0x0000);
+        draw_string(spi, "pressure", 10, 110, 0x0000);
+
+        // Read temperature and calculate in F
+        int32_t adc_T = read_raw_temp_C(sensor_handle);
+        int32_t temp_F_x100 = calculate_temp_F(&calib, adc_T);
+
+        // Compare temperature from previous reading to update LCD with new temp without overlap
+        if (old_temp != temp_F_x100)
+        {
+            char old_str[16];
+            snprintf(old_str, sizeof(old_str), "%" PRId32 ".%02" PRId32 "F", old_temp / 100, old_temp % 100);
+            draw_string(spi, old_str, 100, 60, 0xFFFF);
+        }
+        old_temp = temp_F_x100;
+
+        // Display new temperature
+        char str[16];
+        snprintf(str, sizeof(str), "%" PRId32 ".%02" PRId32 "F", temp_F_x100 / 100, temp_F_x100 % 100);
+        draw_string(spi, str, 100, 60, 0x0000);
+
+        vTaskDelay(pdMS_TO_TICKS(1000));
+    }
+}
+
+void send_command(spi_device_handle_t spi, uint8_t cmd)
+{
+    gpio_set_level(PIN_DC, 0);
+    spi_transaction_t transaction = {
+        .length = 8,
+        .tx_buffer = &cmd};
+    esp_err_t ret = spi_device_transmit(spi, &transaction);
+    if (ret != ESP_OK)
+    {
+        printf("send_command failed: %d\n", ret);
+    }
+}
+
+void send_data(spi_device_handle_t spi, uint8_t data)
+{
+    gpio_set_level(PIN_DC, 1);
+    spi_transaction_t transaction = {
+        .length = 8,
+        .tx_buffer = &data};
+    esp_err_t ret = spi_device_transmit(spi, &transaction);
+    if (ret != ESP_OK)
+    {
+        printf("send_command failed: %d\n", ret);
+    }
+}
+
+void ili9341_init(spi_device_handle_t spi)
+{
+    uint8_t cmd, x, numArgs;
+    const uint8_t *addr = initcmd;
+    while ((cmd = *addr++) > 0)
+    {
+        x = *addr++;
+        numArgs = x & 0x7F;
+        send_command(spi, cmd);
+        for (int i = 0; i < numArgs; i++)
+        {
+            send_data(spi, *addr++);
+        }
+        if (x & 0x80)
+            vTaskDelay(pdMS_TO_TICKS(150));
+    }
+}
+
+void fill_screen(spi_device_handle_t spi, uint16_t color)
+{
+    // Set address window to the whole screen (0,0) to (239,319)
+    send_command(spi, 0x2B); // Page (Row) Address Set
+    send_data(spi, 0x00);
+    send_data(spi, 0x00);
+    send_data(spi, 0x01);
+    send_data(spi, 0x3F); // 319
+
+    send_command(spi, 0x2A); // Column Address Set
+    send_data(spi, 0x00);
+    send_data(spi, 0x00);
+    send_data(spi, 0x00);
+    send_data(spi, 0xEF); // 239
+
+    int chunk_pixels = 1024;
+    uint8_t buffer[chunk_pixels * 2]; // Multiply by 2 since 2 bytes per pixel
+    uint8_t hi = color >> 8, lo = color & 0xFF;
+    for (int i = 0; i < chunk_pixels * 2 - 1; i += 2)
+    {
+        buffer[i] = hi;
+        buffer[i + 1] = lo;
+    }
+
+    send_command(spi, 0x2C); // Memory Write
+    gpio_set_level(PIN_DC, 1);
+
+    for (int i = 0; i < SCREEN_HEIGHT * SCREEN_WIDTH / chunk_pixels; i++)
+    {
+        spi_transaction_t t = {
+            .length = 8 * 2 * chunk_pixels,
+            .tx_buffer = buffer};
+        esp_err_t ret = spi_device_transmit(spi, &t);
+        if (ret != ESP_OK)
+        {
+            printf("SPI transmit failed at chunk, sent so far unknown: %d\n", ret);
+        }
+    }
+}
+
+void draw_pixel(spi_device_handle_t spi, int x, int y, uint16_t color)
+{
+    // Column Address
+    send_command(spi, 0x2A);         // Column Address Set
+    send_data(spi, (x >> 8) & 0xFF); // SC (Start Column) 15:8
+    send_data(spi, x & 0xFF);        // SC 7:0
+    send_data(spi, (x >> 8) & 0xFF); // EC 15:8
+    send_data(spi, x & 0xFF);        // EC 7:0
+
+    // Row Address
+    send_command(spi, 0x2B);         // Page Address Set
+    send_data(spi, (y >> 8) & 0xFF); // SP (Start Page) 15:8
+    send_data(spi, y & 0xFF);        // SP 7:0
+    send_data(spi, (y >> 8) & 0xFF); // EP 15:8
+    send_data(spi, y & 0xFF);        // EP 7:0
+
+    // Change Pixel Values
+    send_command(spi, 0x2C); // Memory Write
+    send_data(spi, color >> 8);
+    send_data(spi, color & 0xFF);
+}
+
+void draw_char(spi_device_handle_t spi, char c, int x, int y, uint16_t color)
+{
+    for (int row = 0; row < 16; row++)
+    {
+        uint8_t byte = font8x16[(unsigned char)c][row]; // byte is each hex value within each char array stored in font8x16
+        for (int col = 0; col < 8; col++)
+        { // Each byte represents what pixels are on for each row for font
+            if (byte & (0x80 >> col))
+            { // 0x80 to start at bit 7 and shift down using col
+                draw_pixel(spi, x + col, y + row, color);
+            }
+        }
+    }
+}
+
+void draw_string(spi_device_handle_t spi, char *str, int x, int y, uint16_t color)
+{
+    int curr_x = x;
+    int i = 0;
+    while (str[i] != '\0')
+    {
+        draw_char(spi, str[i], curr_x, y, color);
+        curr_x += 9;
+        str++;
+    }
+}
+
+void sensor_read_calibration(i2c_master_dev_handle_t sensor, bme280_calib_t *calib)
+{
+    int16_t values[15];
+    uint8_t reg_addr[15] = {0x88, 0x8A, 0x8C, 0x8E, 0x90, 0x92, 0x94, 0x96, 0x98, 0x9A, 0x9C, 0x9E, 0xA1, 0xE1, 0xE3};
+    for (int i = 0; i < 15; i++)
+    {
+        // 0xA1 and 0xE3 are 1-byte registers
+        if (reg_addr[i] == 0xA1 || reg_addr[i] == 0xE3)
+        {
+            uint8_t data;
+            i2c_master_transmit_receive(sensor, &reg_addr[i], 1, &data, 1, -1);
+            values[i] = data;
+        }
+        else
+        {
+            uint8_t data[2];
+            i2c_master_transmit_receive(sensor, &reg_addr[i], 1, data, 2, -1);
+            values[i] = (data[1] << 8) | data[0];
+        }
+    }
+
+    calib->dig_T1 = (uint16_t)values[0];
+    calib->dig_T2 = values[1];
+    calib->dig_T3 = values[2];
+    calib->dig_P1 = (uint16_t)values[3];
+    calib->dig_P2 = values[4];
+    calib->dig_P3 = values[5];
+    calib->dig_P4 = values[6];
+    calib->dig_P5 = values[7];
+    calib->dig_P6 = values[8];
+    calib->dig_P7 = values[9];
+    calib->dig_P8 = values[10];
+    calib->dig_P9 = values[11];
+    calib->dig_H1 = values[12];
+    calib->dig_H2 = values[13];
+    calib->dig_H3 = values[14];
+
+    // Calibrate 0xE4, 0xE5, 0xE6 (dig_H4, dig_H5)
+    uint8_t reg = 0xE4;
+    uint8_t dig_H456[3];
+    i2c_master_transmit_receive(sensor, &reg, 1, dig_H456, 3, -1);
+    calib->dig_H4 = (int16_t)((dig_H456[0] << 4) | (dig_H456[1] & 0x0F));
+    calib->dig_H5 = (int16_t)((dig_H456[2] << 4) | (dig_H456[1] >> 4));
+
+    // Calibrate 0xE7 (dig_H6)
+    uint8_t h6;
+    reg = 0xE7;
+    i2c_master_transmit_receive(sensor, &reg, 1, &h6, 1, -1);
+    calib->dig_H6 = (int8_t)h6;
+}
+
+int32_t read_raw_temp_C(i2c_master_dev_handle_t sensor)
+{
+    uint8_t reg = 0xFA;
+    uint8_t data[3];
+    i2c_master_transmit_receive(sensor, &reg, 1, data, 3, -1);
+
+    int32_t adc_T = ((int32_t)data[0] << 12) | ((int32_t)data[1] << 4) | (data[2] >> 4);
+    return adc_T;
+}
+
+int32_t compensate_T_int32(bme280_calib_t *calib, int32_t adc_T)
+{
+    int32_t var1, var2, T;
+    var1 = ((((adc_T >> 3) - ((int32_t)calib->dig_T1 << 1))) * ((int32_t)calib->dig_T2)) >> 11;
+    var2 = (((((adc_T >> 4) - ((int32_t)calib->dig_T1)) * ((adc_T >> 4) - ((int32_t)calib->dig_T1))) >> 12) * ((int32_t)calib->dig_T3)) >> 14;
+    t_fine = var1 + var2;
+    T = (t_fine * 5 + 128) >> 8;
+    return T;
+}
+
+int32_t calculate_temp_F(bme280_calib_t *calib, int32_t adc_T)
+{
+    return (compensate_T_int32(calib, adc_T) * 9 / 5) + 3200;
+}
+
+void fill_background(spi_device_handle_t spi, uint16_t color)
+{
+    for (int x = 0; x < SCREEN_WIDTH; x++)
+    {
+        for (int y = 0; y < SCREEN_HEIGHT; y++)
+        {
+            draw_pixel(spi, x, y, color);
+        }
+    }
+}
