@@ -1,0 +1,8 @@
+BasedOnStyle: LLVM
+ColumnLimit: 120
+
+# Break after { and indent each field on its own line (no aligning to first field)
+AlignAfterOpenBracket: BlockIndent
+
+BinPackArguments: true
+BinPackParameters: true
